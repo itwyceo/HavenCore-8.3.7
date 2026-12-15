@@ -16,6 +16,14 @@ if(NOT BUILDDIR)
   set(BUILDDIR ${CMAKE_BINARY_DIR})
 endif()
 
+# cmake -P (script mode) may inherit a stale GIT_EXECUTABLE from CMakeCache.txt
+# (e.g. an old PortableGit path after a tool upgrade). Re-resolve git from PATH
+# into a fresh variable so the revision string always reflects real git data.
+find_program(_GENREV_GIT NAMES git git.exe NO_CACHE)
+if(_GENREV_GIT)
+  set(GIT_EXECUTABLE ${_GENREV_GIT})
+endif()
+
 if(WITHOUT_GIT)
   set(rev_date "1970-01-01 00:00:00 +0000")
   set(rev_hash "unknown")

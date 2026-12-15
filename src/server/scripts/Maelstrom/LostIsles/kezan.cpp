@@ -22,6 +22,7 @@
 #include "CreatureTextMgrImpl.h"
 #include "GameObject.h"
 #include "Item.h"
+#include "ObjectAccessor.h"
 #include "PhasingHandler.h"
 #include "Player.h"
 #include "ScriptMgr.h"
@@ -56,26 +57,36 @@ struct npc_defiant_troll : public ScriptedAI
     void Reset() override
     {
         rebuffTimer = 5000;
+        _shocked = false;
+        _depositGUID.Clear();
+        _miningTimer = 0;
     }
 
     void MovementInform(uint32 /*type*/, uint32 /*id*/) override
     {
-        if (GameObject* Deposit = me->FindNearestGameObject(GO_DEPOSIT, 20.f))
-            me->SetFacingToObject(Deposit);
+        // Face the exact deposit we walked to, not a possibly closer neighbour.
+        if (GameObject* Deposit = ObjectAccessor::GetGameObject(*me, _depositGUID))
+            me->SetFacingToObject(Deposit, true); // force: IsStopped() is false inside MovementInform
         me->HandleEmoteCommand(EMOTE_STATE_WORK_MINING);
         me->LoadEquipment(3, true);
+        _miningTimer = 10000; // despawn 10s after mining animation starts
     }
 
     void JustReachedHome() override { }
 
     void SpellHit(Unit* caster, SpellInfo const* spell) override
     {
+        if (_shocked)
+            return;
+
         if (!me->HasAura(SPELL_RAGE))
             return;
 
         if (spell->Id == SPELL_GOBLIN_BELT_SHOCKER && caster->IsPlayer()
             && caster->ToPlayer()->GetQuestStatus(QUEST_GOOD_HELP_IS_HARD_TO_FIND) == QUEST_STATUS_INCOMPLETE)
         {
+            _shocked = true;
+            me->RemoveNpcFlag(UNIT_NPC_FLAG_SPELLCLICK); // hide click-cursor, one shock per creature
             caster->ToPlayer()->KilledMonsterCredit(DEFFIANT_KILL_CREDIT, me->GetGUID());
             me->HandleEmoteCommand(EMOTE_ONESHOT_NONE);
             me->RemoveAllAuras();
@@ -83,7 +94,12 @@ struct npc_defiant_troll : public ScriptedAI
             Talk(urand(0, 6), caster);
 
             if (GameObject* Deposit = me->FindNearestGameObject(GO_DEPOSIT, 20.f))
-                me->GetMotionMaster()->MovePoint(1, Deposit->GetPositionX() - 2.f, Deposit->GetPositionY(), Deposit->GetPositionZ());
+            {
+                _depositGUID = Deposit->GetGUID();
+                float x, y, z;
+                Deposit->GetContactPoint(me, x, y, z, 1.f); // ground-corrected point on the troll side of the deposit
+                me->GetMotionMaster()->MovePoint(1, x, y, z);
+            }
         }
     }
 
@@ -91,6 +107,20 @@ struct npc_defiant_troll : public ScriptedAI
 
     void UpdateAI(uint32 diff) override
     {
+        if (_shocked)
+        {
+            if (_miningTimer == 0)
+                return; // still walking to the deposit, mining has not started
+            if (_miningTimer > diff)
+                _miningTimer -= diff;
+            else
+            {
+                me->HandleEmoteCommand(EMOTE_STATE_NONE);
+                me->DespawnOrUnsummon(); // respawn after DB spawntimesecs; Reset() clears _shocked
+            }
+            return;
+        }
+
         if (me->HasAura(SPELL_RAGE))
             return;
 
@@ -120,6 +150,9 @@ struct npc_defiant_troll : public ScriptedAI
 
 private:
     uint32 rebuffTimer;
+    bool _shocked;
+    ObjectGuid _depositGUID;
+    uint32 _miningTimer;
 };
 
 enum QuestRollingMyHomies
