@@ -218,6 +218,19 @@ public:
             player->CastSpell(player, SPELL_GENERIC_INVISIBILITY_DETECTION_2, true);
             player->CastSpell(player, SPELL_GENERIC_INVISIBILITY_DETECTION_3, true);
         }
+        else if (newStatus == QUEST_STATUS_REWARDED)
+        {
+            // 14071: after turning in the quest, make the three riding homies
+            // (Ace 34957 / Gobber 34958 / Izzy 34959) dismount and despawn 1s later.
+            for (auto const& itr : seatPerHomie)
+            {
+                if (Creature* homie = player->GetSummonedCreatureByEntry(itr.first))
+                {
+                    homie->ExitVehicle();
+                    homie->DespawnOrUnsummon(1000);
+                }
+            }
+        }
     }
 };
 

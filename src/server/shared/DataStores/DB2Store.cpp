@@ -70,9 +70,10 @@ void DB2StorageBase::WriteRecordData(char const* entry, uint32 locale, ByteBuffe
                 {
                     LocalizedString* locStr = *(LocalizedString**)entry;
                     if (locStr->Str[locale][0] == '\0')
-                        locale = 0;
+                        buffer << locStr->Str[0];
+                    else
+                        buffer << locStr->Str[locale];
 
-                    buffer << locStr->Str[locale];
                     entry += sizeof(LocalizedString*);
                     break;
                 }
