@@ -18,6 +18,8 @@
  */
 
 #include "Creature.h"
+#include "ObjectAccessor.h"
+#include "Log.h"
 #include "CreatureTextMgr.h"
 #include "CreatureTextMgrImpl.h"
 #include "GameObject.h"
@@ -257,17 +259,12 @@ struct npc_hot_rod_rolling_my_homies : public ScriptedAI
                 context.Repeat();
             });
 
+            // Only seat homies that are actually summoned during the active
+            // quest. After the quest is rewarded the key (item 46856) must
+            // summon an empty hot rod - never re-summon Ace/Izzy/Gobber.
             for (auto itr : seatPerHomie)
-            {
                 if (Creature* homie = player->GetSummonedCreatureByEntry(itr.first))
                     homie->AI()->DoAction(ACTION_HOMIES_ENTER_VEHICLE);
-                else if (player->GetQuestStatus(QUEST_ROLLING_WITH_MY_HOMIES) == QUEST_STATUS_REWARDED)
-                {
-                    uint32 seatId, resummonSpellId;
-                    std::tie(seatId, resummonSpellId) = itr.second;
-                    player->CastSpell(nullptr, resummonSpellId, true);
-                }
-            }
         }
     }
 };
@@ -933,6 +930,15 @@ enum
 
     NPC_SUMMON_BILGWATER_BUCCANEER      = 37179,
     NPC_SUMMON_BILGWATER_BUCCANEER_2    = 37213,
+
+    // 24502 phase isolation: the static decorative 48526 Bilgewater Buccaneer
+    // world spawn lives in phase 169. While doing 24502 the player switches to
+    // a dedicated empty phase so only our clickable summoned vehicle (37179)
+    // and its sharks (which inherit this phase) are visible. On dismount we
+    // return to phase 169 so the decorations and Coach Crosscheck (37106,
+    // also phase 169) reappear and the quest can be turned in.
+    PHASE_KEZAN_DEFAULT                  = 169,
+    PHASE_KEZAN_BUCCANEER_ISOLATION      = 9001,
 };
 
 // 24502
@@ -977,12 +983,44 @@ class npc_coach_crosscheck: public CreatureScript
 public:
     npc_coach_crosscheck() : CreatureScript("npc_coach_crosscheck") {}
 
-    bool OnQuestAccept(Player* player, Creature* /*creature*/, Quest const* quest) override
+    bool OnQuestAccept(Player* player, Creature* creature, Quest const* quest) override
     {
         if (quest->GetQuestId() == QUEST_NECESSARY_ROUGHNESS)
         {
-            player->CastSpell(nullptr, SPELL_SUMMON_BILGWATER_BUCCANEER, true);
             player->RemoveAurasDueToSpell(SPELL_GENERIC_INVISIBILITY_DETECTION_4);
+
+            // Spawn the phase-1 vehicle at NPC 48526's spot. It stays put and is
+            // clickable (npc_spellclick_spells 37179 -> 70016 Control Vehicle).
+            // The player walks to it and clicks to board. No shark wave is spawned
+            // here: waves only start from PassengerBoarded (player actually boarded).
+            creature->GetScheduler().Schedule(100ms, [player](TaskContext /*context*/)
+            {
+                if (player->GetVehicle())
+                    return;
+
+                // Enter an empty isolation phase so the static decorative 48526
+                // Buccaneer (phase 169) at this exact spot is not visible. Do this
+                // here in the delayed callback, after the quest-accept flow has
+                // finished re-applying phase 169 / the invisibility aura - doing it
+                // synchronously in OnQuestAccept gets overwritten. The vehicle and
+                // sharks summoned below inherit this phase. Phase is restored to
+                // 169 when the player dismounts.
+                player->RemoveAurasDueToSpell(SPELL_GENERIC_INVISIBILITY_DETECTION_4);
+                PhasingHandler::RemovePhase(player, PHASE_KEZAN_DEFAULT, true);
+                PhasingHandler::AddPhase(player, PHASE_KEZAN_BUCCANEER_ISOLATION, true);
+
+                if (player->FindNearestCreature(NPC_SUMMON_BILGWATER_BUCCANEER, 100.0f, true))
+                {
+                    TC_LOG_ERROR("scripts", "[24502] OnQuestAccept vehicle already exists");
+                    return;
+                }
+
+                // NPC 48526 (Bilgewater Buccaneer) world spawn point.
+                Creature* veh = player->SummonCreature(NPC_SUMMON_BILGWATER_BUCCANEER,
+                    -8250.91f, 1484.29f, 41.4999f, 3.12414f,
+                    TEMPSUMMON_TIMED_DESPAWN, 300 * IN_MILLISECONDS);
+                TC_LOG_ERROR("scripts", "[24502] OnQuestAccept spawned clickable vehicle at 48526 spot entry=%u", veh ? veh->GetEntry() : 0);
+            });
         }
 
         return false;
@@ -1005,18 +1043,41 @@ const Position SharkPos[8] =
 // 37213
 struct npc_boucanier_gob : public ScriptedAI
 {
-    npc_boucanier_gob(Creature* creature) : ScriptedAI(creature){ }
+    npc_boucanier_gob(Creature* creature) : ScriptedAI(creature)
+    {
+        // 37179 (24502) stays rooted at the summon spot - the player only
+        // throws footbombs at sharks that swim in, so it must not roam.
+        // 37213 (28414) is a drivable kick-ball vehicle: it MUST be able to
+        // move, so do not root it. Dismount cleanup is handled by the explicit
+        // DespawnOrUnsummon in PassengerBoarded(false) below (the old follow
+        // bug came from SmartAI, which this entry no longer uses).
+        if (creature->GetEntry() == NPC_SUMMON_BILGWATER_BUCCANEER)
+            me->SetControlled(true, UNIT_STATE_ROOT);
+    }
+
+    static constexpr uint32 SHARK_WAVE_GROUP = 1;
 
     void Reset() override
     {
-        if (me->GetEntry() == NPC_SUMMON_BILGWATER_BUCCANEER_2)
-            if (me->IsSummon())
-                if (Unit* summoner = me->ToTempSummon()->GetSummoner())
-                    if (summoner->IsPlayer())
-                        summoner->EnterVehicle(me);
+        // Phase 2 (28414) vehicle keeps the original immediate auto-board.
+        // Phase 1 (24502) stays put and is boarded by the player via spellclick.
+        if (me->GetEntry() == NPC_SUMMON_BILGWATER_BUCCANEER_2 && me->IsSummon())
+            if (Unit* summoner = me->ToTempSummon()->GetSummoner())
+                if (summoner->IsPlayer())
+                    summoner->EnterVehicle(me);
     }
 
     void OnCharmed(bool /*apply*/) override { }
+
+    // Spawn one wave of 8 sharks. Credit is per-shark (KilledMonsterCredit in
+    // npc_shark_gob::SpellHit), so progress accumulates across waves and never
+    // resets just because a wave was not fully cleared.
+    void SpawnSharkWave()
+    {
+        for (uint8 count = 0; count < 8; ++count)
+            me->SummonCreature(37114, SharkPos[count], TEMPSUMMON_TIMED_OR_CORPSE_DESPAWN, 120 * IN_MILLISECONDS);
+        TC_LOG_ERROR("scripts", "[24502] spawned shark wave");
+    }
 
     void PassengerBoarded(Unit* who, int8 /*seatId*/, bool apply) override
     {
@@ -1026,22 +1087,55 @@ struct npc_boucanier_gob : public ScriptedAI
 
         if (apply)
         {
-            me->SetSpeed(MOVE_RUN, 0.001f);
+            // 37179 only: almost-zero run speed keeps the shark-bombing vehicle
+            // planted at its spot. 37213 must keep its normal speed so the player
+            // can actually drive it to chase/kick the ball in 28414.
+            if (me->GetEntry() == NPC_SUMMON_BILGWATER_BUCCANEER)
+                me->SetSpeed(MOVE_RUN, 0.001f);
             player->RemoveAurasDueToSpell(SPELL_GENERIC_INVISIBILITY_DETECTION_4);
 
             if (player->GetQuestStatus(QUEST_NECESSARY_ROUGHNESS) == QUEST_STATUS_INCOMPLETE)
             {
-                player->KilledMonsterCredit(48271, me->GetGUID());
+                ObjectGuid playerGUID = player->GetGUID();
+                // KilledMonsterCredit must use the credit entry with an EMPTY guid:
+                // passing the vehicle guid makes the core resolve real_entry to the
+                // vehicle (37179) instead of 48271, so the objective never advances.
+                player->KilledMonsterCredit(48271);
                 me->AddAura(70016, me);
 
-                for (uint8 count = 0; count < 8; ++count)
-                    me->SummonCreature(37114, SharkPos[count], TEMPSUMMON_TIMED_OR_CORPSE_DESPAWN, 120 * IN_MILLISECONDS);
+                // First wave immediately, then keep refilling while the quest is
+                // still active: once all sharks of a wave are gone, spawn another.
+                SpawnSharkWave();
+
+                me->GetScheduler().Schedule(2s, SHARK_WAVE_GROUP, [this, playerGUID](TaskContext context)
+                {
+                    Player* plr = ObjectAccessor::GetPlayer(*me, playerGUID);
+                    // Stop on abandon / complete / leaving the phase (log out / far away).
+                    if (!plr || plr->GetQuestStatus(QUEST_NECESSARY_ROUGHNESS) != QUEST_STATUS_INCOMPLETE ||
+                        plr->GetDistance(me) > 100.0f)
+                    {
+                        context.CancelGroup(SHARK_WAVE_GROUP);
+                        return;
+                    }
+
+                    if (!me->FindNearestCreature(37114, 100.0f, true))
+                        SpawnSharkWave();
+
+                    context.Repeat(3s);
+                });
             }
             else if (player->GetQuestStatus(QUEST_FOURTH_AND_GOAL) == QUEST_STATUS_INCOMPLETE)
                 me->AddAura(70065, me);
         }
         else
         {
+            // Player dismounted: leave the isolation phase and return to 169 so
+            // the static 48526 Buccaneer and Coach Crosscheck (37106) reappear.
+            PhasingHandler::RemovePhase(player, PHASE_KEZAN_BUCCANEER_ISOLATION, true);
+            PhasingHandler::AddPhase(player, PHASE_KEZAN_DEFAULT, true);
+
+            // Stop wave refills, clear sharks, restore invis, despawn.
+            me->GetScheduler().CancelGroup(SHARK_WAVE_GROUP);
             player->CastSpell(player, SPELL_GENERIC_INVISIBILITY_DETECTION_4, true);
             me->CastSpell(nullptr, SPELL_DESPAWN_SHARKS, true);
             me->GetScheduler().Schedule(1s, [this](TaskContext /*context*/)
@@ -1067,6 +1161,14 @@ struct npc_shark_gob : public ScriptedAI
         {
             me->GetMotionMaster()->MovePoint(1, -8260.0f, me->GetPositionY(), me->GetPositionZ());
         });
+    }
+
+    void MovementInform(uint32 type, uint32 id) override
+    {
+        // Reached the far end of the swim path: leave the scene so the vehicle
+        // can spawn the next wave (credit is per-shark and already accumulated).
+        if (type == POINT_MOTION_TYPE && id == 1)
+            me->DespawnOrUnsummon();
     }
 
     void SpellHit(Unit* caster, const SpellInfo* spell) override

@@ -8,75 +8,53 @@
 # WITHOUT ANY WARRANTY, to the extent permitted by law; without even the
 # implied warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.
 
-# User has manually chosen to ignore the git-tests, so throw them a warning.
-# This is done EACH compile so they can be alerted about the consequences.
-
 if(NOT BUILDDIR)
   # Workaround for funny MSVC behaviour - this segment is only used when using cmake gui
   set(BUILDDIR ${CMAKE_BINARY_DIR})
 endif()
 
-# cmake -P (script mode) may inherit a stale GIT_EXECUTABLE from CMakeCache.txt
-# (e.g. an old PortableGit path after a tool upgrade). Re-resolve git from PATH
-# into a fresh variable so the revision string always reflects real git data.
-find_program(_GENREV_GIT NAMES git git.exe NO_CACHE)
-if(_GENREV_GIT)
-  set(GIT_EXECUTABLE ${_GENREV_GIT})
-endif()
+# Use the git binary from PATH directly. find_program()/GIT_EXECUTABLE is not
+# reliable here: this file is also executed via `cmake -P` (script mode) from
+# the build-stage target, where CMakeCache variables are not loaded and
+# find_program can resolve a stale/broken portable-git path.
+set(_git git)
 
 if(WITHOUT_GIT)
-  set(rev_date "1970-01-01 00:00:00 +0000")
   set(rev_hash "unknown")
+  set(rev_date "1970-01-01 00:00:00 +0000")
   set(rev_branch "Archived")
 else()
-  if(GIT_EXECUTABLE)
-    # Create a revision-string that we can use
+  # Create a revision-string that we can use
+  execute_process(
+    COMMAND ${_git} describe --long --match init --dirty=+ --abbrev=12
+    WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"
+    OUTPUT_VARIABLE rev_info
+    OUTPUT_STRIP_TRAILING_WHITESPACE
+    ERROR_QUIET
+  )
+
+  # If there is no 'init' tag (or no tags at all), fall back to the current commit hash
+  if(NOT rev_info)
     execute_process(
-      COMMAND "${GIT_EXECUTABLE}" describe --long --match init --dirty=+ --abbrev=12
+      COMMAND ${_git} rev-parse --short=12 HEAD
       WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"
       OUTPUT_VARIABLE rev_info
       OUTPUT_STRIP_TRAILING_WHITESPACE
       ERROR_QUIET
     )
-
-    # If there is no 'init' tag (or no tags at all), fall back to the current commit hash
-    if(NOT rev_info)
-      execute_process(
-        COMMAND "${GIT_EXECUTABLE}" rev-parse --short=12 HEAD
-        WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"
-        OUTPUT_VARIABLE rev_info
-        OUTPUT_STRIP_TRAILING_WHITESPACE
-        ERROR_QUIET
-      )
-    endif()
-
-    # And grab the commits timestamp
-    execute_process(
-      COMMAND "${GIT_EXECUTABLE}" show -s --format=%ci
-      WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"
-      OUTPUT_VARIABLE rev_date
-      OUTPUT_STRIP_TRAILING_WHITESPACE
-      ERROR_QUIET
-    )
-
-    # Also retrieve branch name
-    execute_process(
-      COMMAND "${GIT_EXECUTABLE}" rev-parse --abbrev-ref HEAD
-      WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"
-      OUTPUT_VARIABLE rev_branch
-      OUTPUT_STRIP_TRAILING_WHITESPACE
-      ERROR_QUIET
-    )
   endif()
 
+  # Also retrieve branch name
+  execute_process(
+    COMMAND ${_git} rev-parse --abbrev-ref HEAD
+    WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"
+    OUTPUT_VARIABLE rev_branch
+    OUTPUT_STRIP_TRAILING_WHITESPACE
+    ERROR_QUIET
+  )
+
   # Last minute check - ensure that we have a proper revision
-  # If everything above fails (means the user has erased the git revision control directory or removed the origin/HEAD tag)
   if(NOT rev_info)
-    # No valid ways available to find/set the revision/hash, so let's force some defaults
-    message(STATUS "
-    Could not find a proper repository signature (hash) - you may need to pull tags with git fetch -t
-    Continuing anyway - note that the versionstring will be set to \"unknown 1970-01-01 00:00:00 (Archived)\"")
-    set(rev_date "1970-01-01 00:00:00 +0000")
     set(rev_hash "unknown")
     set(rev_branch "Archived")
   else()
@@ -85,13 +63,15 @@ else()
   endif()
 endif()
 
-# Create the actual revision_data.h file from the above params
-if(NOT "${rev_hash_cached}" MATCHES "${rev_hash}" OR NOT "${rev_branch_cached}" MATCHES "${rev_branch}" OR NOT EXISTS "${BUILDDIR}/revision_data.h")
-  configure_file(
-    "${CMAKE_SOURCE_DIR}/revision_data.h.in.cmake"
-    "${BUILDDIR}/revision_data.h"
-    @ONLY
-  )
-  set(rev_hash_cached "${rev_hash}" CACHE INTERNAL "Cached commit-hash")
-  set(rev_branch_cached "${rev_branch}" CACHE INTERNAL "Cached branch name")
-endif()
+# Stamp the build with the CURRENT compile time so the version string always
+# shows the latest date on every build (git commit date is intentionally not
+# used for _DATE).
+string(TIMESTAMP rev_date "%Y-%m-%d %H:%M:%S")
+
+# Always regenerate revision_data.h so the timestamp is fresh on each build.
+# (The old caching guard prevented the header from being rewritten.)
+configure_file(
+  "${CMAKE_SOURCE_DIR}/revision_data.h.in.cmake"
+  "${BUILDDIR}/revision_data.h"
+  @ONLY
+)
